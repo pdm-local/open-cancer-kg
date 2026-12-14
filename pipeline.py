@@ -36,7 +36,7 @@ Run examples
   # Full run, all sources (leave overnight)
   python pipeline.py --source pubmed   --limit 50000 --workers 3
   python pipeline.py --source trials   --limit 20000 --workers 2
-  python pipeline.py --source pubchem  --limit 10000 --workers 2
+  python pipeline.py --source pubchem  --limit 100 --workers 2
 
   # Also write 5 Q&A pairs per document (off by default, doubles the time)
   python pipeline.py --source pubmed --limit 100 --qa
@@ -256,7 +256,6 @@ def index_entities(conn: sqlite3.Connection, doc_id: str, source: str, record: d
 
 def ollama_generate(prompt: str, system: str, temperature: float = 0.05,
                     max_tokens: int = 1500, force_json: bool = False) -> str:
-    # force_json kept for API compatibility but not used - schema too complex
     payload = {
         "model":   LLM_MODEL,
         "prompt":  prompt,
@@ -265,7 +264,8 @@ def ollama_generate(prompt: str, system: str, temperature: float = 0.05,
         "think":   False,   # a thinking model would spend num_predict before the JSON
         "options": {"temperature": temperature, "num_predict": max_tokens},
     }
-    # Note: not using format=json - complex nested schema breaks it
+    if force_json:
+        payload["format"] = "json"
     for attempt in range(4):
         try:
             r = requests.post(
@@ -321,12 +321,13 @@ EXTRACTION_SYSTEM = """
 You extract cancer research data. Return ONLY a JSON object, no text before or after.
 
 Example output format:
-{"title":"...","summary":"...","document_type":"research_paper","cancer_types":[],"pathways_mentioned":[],"compounds":[],"genes_proteins":[],"mechanism_of_action":"...","experimental_result":{"effect":"...","model":"...","outcome":"positive","followed_up":false},"similar_terms":[],"potential_connections":[],"year":null,"study_phase":"preclinical","data_quality":"high"}
+{"title":"...","summary":"...","document_type":"research_paper","cancer_types":[],"pathways_mentioned":[],"compounds":[],"genes_proteins":[],"mechanism_of_action":"...","experimental_result":{"effect":"...","model":"...","outcome":"positive","followed_up":null},"similar_terms":[],"potential_connections":[],"year":null,"study_phase":"preclinical","data_quality":"high"}
 
 Rules:
 - document_type: research_paper, clinical_trial, compound_profile, or review
 - outcome: positive, negative, mixed, or inconclusive
-- followed_up: false if this finding was never built upon (= research gap)
+- followed_up: null unless the supplied source explicitly establishes follow-up; a single abstract or trial registration cannot establish that a finding was never followed up
+- For clinical trial registrations without posted results, outcome must be inconclusive; planned outcomes are not observed results
 - potential_connections: hypotheses like "Compound X inhibits KRAS - untested in pancreatic cancer"
 - study_phase: preclinical, phase_1, phase_2, phase_3, approved, or unknown
 - data_quality: high, medium, or low
@@ -336,14 +337,17 @@ Rules:
 
 def extract_cancer_record(text: str) -> dict:
     prompt = (
-        f"Document to extract from:\n\n{text[:4000]}\n\n"
+        f"Document to extract from:\n\n{text[:8000]}\n\n"
         "Return the JSON extraction:"
     )
-    raw = ollama_generate(prompt, system=EXTRACTION_SYSTEM, temperature=0.05, max_tokens=2048, force_json=True)
-    result = parse_json_response(raw)
-    if isinstance(result, dict):
-        return result
-    log.warning(f"Extraction failed to parse. Raw (first 200 chars): {repr(raw[:200])}")
+    for budget, force_json in ((2048, False), (3072, True)):
+        raw = ollama_generate(prompt, system=EXTRACTION_SYSTEM, temperature=0.05,
+                              max_tokens=budget, force_json=force_json)
+        result = parse_json_response(raw)
+        if isinstance(result, dict) and str(result.get("summary") or "").strip():
+            return result
+        log.warning(f"Extraction failed or lacked summary at {budget} tokens. "
+                    f"Raw (first 200 chars): {repr(raw[:200])}")
     return {}
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -428,6 +432,15 @@ def process_document(doc_id: str, source: str, title: str, raw_text: str) -> dic
     if not extracted:
         return None
 
+    # One source document cannot establish the absence of later follow-up.
+    # This trial fetcher reads registrations, not posted result tables.
+    result = extracted.get("experimental_result")
+    if isinstance(result, dict):
+        result["followed_up"] = None
+        if source == "trials":
+            result["effect"] = None
+            result["outcome"] = "inconclusive"
+
     # Override title if extraction found a cleaner one
     if not extracted.get("title"):
         extracted["title"] = title
@@ -450,6 +463,14 @@ def process_document(doc_id: str, source: str, title: str, raw_text: str) -> dic
         "embed_string": embed_text,      # keep for debugging / re-embedding
         "embedding":    embedding,       # float list, 2,560 numbers for qwen3-embedding:4b
     }
+    if source == "trials":
+        record.update(trial_registry_fields(raw_text))
+        record["source_url"] = "https://clinicaltrials.gov/study/" + doc_id.removeprefix("trial_")
+    elif source == "pubchem":
+        smiles = re.search(r"^SMILES:[ \t]*(\S+)", raw_text, flags=re.MULTILINE)
+        if smiles:
+            record["pubchem_smiles"] = smiles.group(1)
+        record["source_url"] = "https://pubchem.ncbi.nlm.nih.gov/compound/" + doc_id.removeprefix("pubchem_")
     return record
 
 
@@ -460,6 +481,7 @@ def run_embed():
     an interrupted pass resumes from the lines the .tmp already holds.
     """
     check_ollama(need_llm=False)
+    any_missing = False
     for kg_path in sorted(OUTPUT_DIR.glob("kg_*.jsonl")):
         tmp_path = kg_path.with_suffix(".jsonl.tmp")
         have = sum(1 for _ in open(tmp_path, encoding="utf-8")) if tmp_path.exists() else 0
@@ -479,6 +501,9 @@ def run_embed():
         missing = sum(1 for line in open(kg_path, encoding="utf-8")
                       if not json.loads(line).get("embedding"))
         log.info(f"Embedded {kg_path.name}: added {added}, still without an embedding {missing}")
+        any_missing |= missing > 0
+    if any_missing:
+        raise SystemExit("Embedding pass incomplete; rerun --embed to retry missing records")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Source: PubMed  (E-utilities)
@@ -563,7 +588,7 @@ def pubmed_fetch_abstracts(pmids: list[str], batch: int = 200) -> dict[str, dict
             pmid = pmid_el.text.strip()
 
             title_el    = article.find(".//ArticleTitle")
-            abstract_el = article.find(".//AbstractText")
+            abstract_els = article.findall(".//Abstract/AbstractText")
             year_el     = article.find(".//PubDate/Year")
 
             # MeSH terms - gold-standard controlled vocabulary
@@ -573,8 +598,14 @@ def pubmed_fetch_abstracts(pmids: list[str], batch: int = 200) -> dict[str, dict
                 if m.text
             ]
 
-            title    = (title_el.text    or "").strip() if title_el    is not None else ""
-            abstract = (abstract_el.text or "").strip() if abstract_el is not None else ""
+            # PubMed titles and abstracts can contain inline XML (for example
+            # italic gene names) and multiple labeled abstract sections.
+            # Element.text alone stops at the first child element.
+            title = "".join(title_el.itertext()).strip() if title_el is not None else ""
+            abstract = " ".join(
+                section for el in abstract_els
+                if (section := "".join(el.itertext()).strip())
+            )
             year     = int(year_el.text) if year_el is not None and (year_el.text or "").isdigit() else None
 
             if abstract:
@@ -631,10 +662,29 @@ def fetch_pubmed(limit: int = 50000):
 CT_API = "https://clinicaltrials.gov/api/v2/studies"
 
 
+def trial_registry_fields(text: str) -> dict:
+    """Read registry facts from the source text, without model inference."""
+    lines = text.splitlines()
+    status_phase = next((x for x in lines if x.startswith("Status: ")), "")
+    intervention_line = next((x for x in lines if x.startswith("Interventions: ")), "")
+    status, _, phase = status_phase.removeprefix("Status: ").partition(" | Phase: ")
+    interventions = intervention_line.removeprefix("Interventions: ")
+    study_line = next((x for x in lines if x.startswith("Study type: ")), "")
+    study_type, _, has_results = study_line.removeprefix("Study type: ").partition(" | Results posted: ")
+    return {
+        "registration_status": status.strip(),
+        "registered_phase": phase.strip(),
+        "registered_interventions": [x.strip() for x in interventions.split("; ") if x.strip()],
+        "registered_study_type": study_type.strip(),
+        "registry_has_results": has_results.strip().lower() == "true" if has_results else None,
+    }
+
+
 def fetch_trials(limit: int = 20000):
     """
-    Yield (doc_id, title, text) for cancer clinical trials.
-    Filters to interventional trials with cancer conditions.
+    Yield (doc_id, title, text) for cancer registry studies.
+    Includes interventional and observational studies matching the condition
+    and status filters below.
     """
     fetched   = 0
     next_page = None
@@ -649,7 +699,7 @@ def fetch_trials(limit: int = 20000):
             "fields": (
                 "NCTId,BriefTitle,OfficialTitle,BriefSummary,DetailedDescription,"
                 "Condition,InterventionName,InterventionType,Phase,OverallStatus,"
-                "PrimaryOutcomeMeasure,StudyType,EnrollmentCount"
+                "PrimaryOutcomeMeasure,StudyType,EnrollmentCount,HasResults"
             ),
         }
         if next_page:
@@ -680,16 +730,19 @@ def fetch_trials(limit: int = 20000):
             summary = desc_mod.get("briefSummary", "")
             detail  = desc_mod.get("detailedDescription", "")
             conds   = "; ".join(cond_mod.get("conditions", []))
-            phase   = stat_mod.get("phase", "")
+            design_mod = proto.get("designModule", {})
+            phase   = "; ".join(design_mod.get("phases", []))
             status  = stat_mod.get("overallStatus", "")
+            study_type = design_mod.get("studyType", "")
+            has_results = study.get("hasResults", False)
             outcomes= "; ".join(
                 o.get("measure", "") for o in out_mod.get("primaryOutcomes", [])
             )
 
             interventions = []
             for i in int_mod.get("interventions", []):
-                iname = i.get("interventionName", "")
-                itype = i.get("interventionType", "")
+                iname = i.get("name", "")
+                itype = i.get("type", "")
                 if iname:
                     interventions.append(f"{iname} ({itype})" if itype else iname)
 
@@ -699,6 +752,7 @@ def fetch_trials(limit: int = 20000):
             text = (
                 f"{title}\n\n"
                 f"Status: {status} | Phase: {phase}\n"
+                f"Study type: {study_type} | Results posted: {str(has_results).lower()}\n"
                 f"Conditions: {conds}\n"
                 f"Interventions: {'; '.join(interventions)}\n"
                 f"Primary outcomes: {outcomes}\n\n"
@@ -760,7 +814,8 @@ def fetch_pubchem_compound(cid: int) -> dict | None:
             "name":     title_name or props.get("IUPACName", f"Compound {cid}"),
             "formula":  props.get("MolecularFormula", ""),
             "weight":   str(props.get("MolecularWeight", "")),
-            "smiles":   props.get("CanonicalSMILES", "") or props.get("IsomericSMILES", ""),
+            "smiles":   (props.get("SMILES") or props.get("ConnectivitySMILES")
+                         or props.get("CanonicalSMILES") or props.get("IsomericSMILES") or ""),
             "description": desc,
         }
     except Exception as e:
@@ -782,11 +837,11 @@ def pubchem_search_cancer_cids(query: str, limit: int = 500) -> list[int]:
     return []
 
 
-def fetch_pubchem(limit: int = 10000):
+def fetch_pubchem(limit: int = 100):
     """
     Yield (doc_id, title, text) for cancer-relevant compounds from PubChem.
-    Uses specific compound names known to be cancer-relevant - PubChem API
-    requires exact compound names, not generic search terms.
+    Uses a curated list of about 100 cancer-relevant names. ``limit`` is a
+    maximum, not an estimate of how many compounds this source will return.
     """
     # Specific compounds - top cancer drugs + natural compounds + targeted therapy
     # These are the exact names PubChem recognizes
@@ -1073,6 +1128,7 @@ def run(source: str, limit: int, workers: int):
     log.info(f"QA  output → {qa_path}")
 
     done = skipped = errors = 0
+    failed_ids = []
 
     # Cache raw docs locally so we never re-fetch from the API
     cache_path = OUTPUT_DIR / f"raw_cache_{source}_{limit}.jsonl"
@@ -1112,6 +1168,8 @@ def run(source: str, limit: int, workers: int):
             return None, doc_id, "skip"
         try:
             record = process_document(doc_id, source, title, text)
+            if record is None:
+                log.warning(f"Extraction returned no record for {doc_id}")
             return record, doc_id, "ok" if record else "empty"
         except Exception as e:
             log.warning(f"Error on {doc_id}: {e}")
@@ -1135,6 +1193,7 @@ def run(source: str, limit: int, workers: int):
                     skipped += 1
                 else:
                     errors += 1
+                    failed_ids.append(doc_id)
                 bar.set_postfix(done=done, skip=skipped, err=errors, refresh=False)
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1153,6 +1212,7 @@ def run(source: str, limit: int, workers: int):
                         skipped += 1
                     else:
                         errors += 1
+                        failed_ids.append(doc_id)
                     bar.set_postfix(done=done, skip=skipped, err=errors, refresh=False)
 
     kg_writer.close()
@@ -1160,8 +1220,13 @@ def run(source: str, limit: int, workers: int):
     log.info(f"Done | processed={done} skipped={skipped} errors={errors}")
     log.info(f"KG  → {kg_path}")
     log.info(f"QA  → {qa_path}")
+    failure_path = OUTPUT_DIR / f"failed_{source}.json"
+    failure_path.write_text(json.dumps(failed_ids, indent=2) + "\n", encoding="utf-8")
     print_stats(conn)
     conn.close()
+    if errors:
+        log.error(f"{errors} {source} documents failed; IDs saved to {failure_path}. Rerun this stage to retry them.")
+        raise SystemExit(2)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CLI
@@ -1176,7 +1241,7 @@ Examples:
   python pipeline.py --source pubmed  --limit 200          # quick test
   python pipeline.py --source pubmed  --limit 50000        # full run
   python pipeline.py --source trials  --limit 20000
-  python pipeline.py --source pubchem --limit 10000
+  python pipeline.py --source pubchem --limit 100
   python pipeline.py --source pubmed  --limit 200 --qa     # also write Q&A pairs
   python pipeline.py --source pubmed  --limit 200 --no-embed  # extraction only
   python pipeline.py --embed                               # then add the embeddings

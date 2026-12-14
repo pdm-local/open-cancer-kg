@@ -71,28 +71,8 @@ def search_by_entity(entity_type: str, name: str):
 
 
 def show_connections(compound: str):
-    conn = sqlite3.connect(DB_PATH)
-    rows = conn.execute("""
-        SELECT doc_id_a, source_a, doc_id_b, source_b, shared_keys, confidence
-        FROM crossref
-        WHERE shared_keys LIKE ?
-        ORDER BY confidence DESC
-        LIMIT 50
-    """, (f"%{compound.lower()}%",)).fetchall()
-    conn.close()
-
-    print(f"\nCross-source connections involving: '{compound}'")
-    print(f"Found: {len(rows)}\n")
-    for row in rows:
-        keys = json.loads(row[4])
-        print(f"  Confidence: {row[5]:.2f}")
-        print(f"    {row[1]:12} → {row[0]}")
-        print(f"    {row[3]:12} → {row[2]}")
-        if keys.get("cancer_types"):
-            print(f"    Shared cancers:  {', '.join(keys['cancer_types'][:3])}")
-        if keys.get("pathways"):
-            print(f"    Shared pathways: {', '.join(keys['pathways'][:3])}")
-        print()
+    from enriched_query import show_links
+    show_links(compound, 10)
 
 
 def semantic_search(query: str, top_k: int = 10):
@@ -139,46 +119,33 @@ def semantic_search(query: str, top_k: int = 10):
 
 
 def show_gaps():
-    """Show records where followed_up=False - potential research gaps."""
-    records = load_all_records()
-    gaps    = []
-    for rec in records:
-        er = rec.get("experimental_result", {})
-        if er.get("followed_up") is False:
-            gaps.append(rec)
-
-    print(f"\nPotential research gaps (findings not followed up): {len(gaps)}\n")
-    for rec in gaps[:50]:
-        print(f"  [{rec['source']:10}] {rec.get('title','')[:70]}")
-        er = rec.get("experimental_result", {})
-        print(f"           Effect: {er.get('effect','')[:80]}")
-        conns = rec.get("potential_connections", [])
-        for c in conns[:2]:
-            print(f"           ► {c[:100]}")
-        print()
+    print("The old followed_up field has not been validated as a gap signal. "
+          "Use --top-links to review source-backed candidate connections.")
 
 
 def export_connections(out_path: str):
     import csv
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect("work/enrichment/ranked_links.sqlite")
     rows = conn.execute("""
-        SELECT doc_id_a, source_a, doc_id_b, source_b, shared_keys, confidence
-        FROM crossref ORDER BY confidence DESC
+        SELECT doc_id_a, source_a, doc_id_b, source_b, shared_entities,
+               rank_score, relationship_type, compound_source_mentions, context_source_mentions
+        FROM ranked_links ORDER BY rank_score DESC
     """).fetchall()
     conn.close()
 
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["doc_id_a","source_a","doc_id_b","source_b",
-                    "compound","cancer_types","pathways","confidence"])
+                    "compound","cancer_types","pathways","rank_score",
+                    "relationship_type", "compound_source_mentions", "context_source_mentions"])
         for row in rows:
             keys = json.loads(row[4])
             w.writerow([
                 row[0], row[1], row[2], row[3],
-                keys.get("compound",""),
-                "|".join(keys.get("cancer_types",[])),
-                "|".join(keys.get("pathways",[])),
-                row[5],
+                "|".join(keys.get("compound", [])),
+                "|".join(keys.get("cancer_type", [])),
+                "|".join(keys.get("pathway", [])),
+                row[5], row[6], row[7], row[8],
             ])
     print(f"Exported {len(rows)} connections → {out_path}")
 
@@ -188,11 +155,13 @@ if __name__ == "__main__":
     parser.add_argument("--entity",   nargs=2, metavar=("TYPE","NAME"),
                         help="Search by entity type and name (e.g. --entity compound KRAS)")
     parser.add_argument("--connections", metavar="COMPOUND",
-                        help="Show cross-source connections for a compound")
+                        help="Show ranked connections with source evidence for a compound")
+    parser.add_argument("--top-links", type=int, metavar="N",
+                        help="Show N highest-ranked candidate connections with source evidence")
     parser.add_argument("--search",   metavar="QUERY",
                         help="Semantic similarity search")
     parser.add_argument("--gaps",     action="store_true",
-                        help="Show unfollowed research findings")
+                        help="Explain why the old unvalidated gap list is unavailable")
     parser.add_argument("--export-connections", metavar="FILE",
                         help="Export connections to CSV")
     args = parser.parse_args()
@@ -201,6 +170,9 @@ if __name__ == "__main__":
         search_by_entity(args.entity[0], args.entity[1])
     elif args.connections:
         show_connections(args.connections)
+    elif args.top_links:
+        from enriched_query import show_links
+        show_links(limit=args.top_links)
     elif args.search:
         semantic_search(args.search)
     elif args.gaps:

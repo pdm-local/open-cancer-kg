@@ -1,16 +1,59 @@
-# Whitelist policy: ignore EVERYTHING, then re-allow only what was already published.
-# This guarantees nothing new gets committed by accident.
+# Whitelist policy: ignore generated data and explicitly allow pipeline tools.
 
 # 1. Ignore everything
 *
 
-# 2. Re-allow the previously published files (and this .gitignore itself)
+# 2. Re-allow source files (and this .gitignore itself)
 !.gitignore
 !README.md
+!OCKG_V2_PLAN.md
 !pipeline.py
 !query.py
 !requirements.txt
 !analysis/
 !analysis/paper_numbers.py
+!analysis/link_review.md
+!analysis/fulltext_review.md
+!analysis/v2_manifest.json
+!analysis/v2_snapshot.md
+!analysis/annotation_guide.md
+!analysis/link_review_form.md
+!analysis/heldout_sampling_frame.md
+!analysis/freeze_v2_manifest.py
+!analysis/automated_link_screen.py
+!analysis/automated_screen.md
+!analysis/automatic_context_audit.py
+!analysis/v2_evaluation_report.md
+!analysis/check_sample_sources.py
+!analysis/source_check_report.md
+!rank_links_v2.py
+!analysis/v2_ranker_development.md
+!analysis/test_rank_links_v2.py
+!analysis/review_queue_v2.py
+!analysis/final_test_frame.md
+!analysis/final_ranker_comparison.py
+!analysis/final_ranker_comparison.md
+!analysis/diversity_test_frame.md
+!analysis/diversity_policy_comparison.py
+!analysis/diversity_policy_comparison.md
+!analysis/v2_manuscript_draft.md
 !LICENSE
 !run_all.sh
+!audit_outputs.py
+!repair_trial_fields.py
+!refresh_trial_cache.py
+!repair_pubchem_smiles.py
+!sanitize_unverifiable_claims.py
+!fulltext_pilot.py
+!trial_results.py
+!accuracy_sample.py
+!rank_links.py
+!fulltext_evidence.py
+!fulltext_oai.py
+!audit_enrichment.py
+!link_sample.py
+!run_fulltext_enrichment.sh
+!run_fulltext_oai.sh
+!verify_fulltext_ids.py
+!enriched_query.py
+!review_fulltext_links.py
